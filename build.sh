@@ -19,7 +19,7 @@ echo "▶ 编译 MagLED.app（菜单栏应用）"
 APP=build/MagLED.app
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun swiftc -O -target arm64-apple-macos13.0 \
-    -framework AppKit -framework ServiceManagement \
+    -framework AppKit -framework IOKit -framework ServiceManagement \
     -o "$APP/Contents/MacOS/MagLED" \
     src/SMC.swift src/Sock.swift src/app/LEDModeText.swift src/app/main.swift
 cp Info.plist "$APP/Contents/Info.plist"

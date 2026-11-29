@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit.ps
 import ServiceManagement
 
 // MagLED — menu bar app: one-click switch for the MagSafe 3 cable LED.
@@ -37,6 +38,16 @@ final class MagLEDController: NSObject, NSMenuDelegate {
     var nightApplied = false   // whether "night off" is currently in effect by the schedule
     var timer: Timer?
     var refreshWorkItem: DispatchWorkItem?
+    var powerSourceRunLoopSource: CFRunLoopSource?
+    var powerChangeWorkItem: DispatchWorkItem?
+
+    deinit {
+        if let src = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+            powerSourceRunLoopSource = nil
+        }
+        powerChangeWorkItem?.cancel()
+    }
 
     func bootstrap() {
         let defaultItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -111,12 +122,60 @@ final class MagLEDController: NSObject, NSMenuDelegate {
         dnc.addObserver(self, selector: #selector(handleWake), name: NSNotification.Name("com.apple.coreservices.daemon.isTerminalDetected"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
 
+        // power source change (charging -> full, re-plug) re-assertion
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let src = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let controller = Unmanaged<MagLEDController>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async {
+                controller.schedulePowerChangeTick()
+            }
+        }, context)?.takeRetainedValue() {
+            powerSourceRunLoopSource = src
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+        }
+
         updateLoginCheck()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.tick()
         }
         tick()
         refresh()
+    }
+
+    func isOnACPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
+            return true
+        }
+        for ps in list {
+            guard let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] else {
+                continue
+            }
+            if let type = desc[kIOPSTypeKey] as? String, type != kIOPSInternalBatteryType {
+                continue
+            }
+            return (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
+        }
+        return true
+    }
+
+    func schedulePowerChangeTick() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.nightEnabled && self.inNight() && self.supported && self.helperUp {
+                if self.isOnACPower(), self.writeCurrent(1) {
+                    self.current = 1
+                    self.nightApplied = true
+                    self.rebuildMenu()
+                }
+            } else {
+                self.tick()
+            }
+        }
+        powerChangeWorkItem?.cancel()
+        powerChangeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
     }
 
     // ---- state I/O ----
@@ -145,6 +204,12 @@ final class MagLEDController: NSObject, NSMenuDelegate {
             self.helperUp = LedSock.helperRunning()
             self.supported = SMC.isLEDKeySupported()
             if let v = self.readCurrent() { self.current = v }
+            if self.nightEnabled && self.inNight() && self.supported && self.helperUp && self.current != 1 {
+                if self.writeCurrent(1) {
+                    self.current = 1
+                    self.nightApplied = true
+                }
+            }
             self.rebuildMenu()
             if self.nightEnabled { self.tick() }
         }
@@ -291,7 +356,7 @@ final class MagLEDController: NSObject, NSMenuDelegate {
 
     @objc func showAbout() {
         let alert = NSAlert()
-        alert.messageText = "MagLED 1.1"
+        alert.messageText = "MagLED 1.1.1"
         alert.informativeText = """
         MagSafe 3 充电线 LED 开关。
 
@@ -310,10 +375,18 @@ final class MagLEDController: NSObject, NSMenuDelegate {
     @objc func quit() { NSApplication.shared.terminate(nil) }
 
     @objc func handleWake() {
-        // SMC can reset on wake; re-assert current mode if the helper is up
+        // SMC can reset on wake; re-assert current mode (or 01 during night) if the helper is up
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, self.helperUp, self.supported else { return }
-            if self.nightEnabled && !inNight() { self.nightApplied = false }
+            if self.nightEnabled && self.inNight() {
+                if self.writeCurrent(1) {
+                    self.current = 1
+                    self.nightApplied = true
+                    self.rebuildMenu()
+                }
+                return
+            }
+            if self.nightEnabled && !self.inNight() { self.nightApplied = false }
             if self.current != 0 {
                 _ = self.writeCurrent(self.current)
             }
@@ -331,13 +404,28 @@ final class MagLEDController: NSObject, NSMenuDelegate {
     func tick() {
         guard nightEnabled, supported, helperUp else { return }
         let shouldOff = inNight()
-        guard shouldOff != nightApplied else { return }
-        nightApplied = shouldOff
-        let v: UInt8 = shouldOff ? 1 : 0
-        if writeCurrent(v) {
-            current = v
-            rebuildMenu()
-            flash(title: shouldOff ? "夜间模式：灯已关闭" : "夜间结束：恢复系统")
+        if shouldOff {
+            if !nightApplied {
+                if writeCurrent(1) {
+                    current = 1
+                    nightApplied = true
+                    rebuildMenu()
+                    flash(title: "夜间模式：灯已关闭")
+                }
+            } else if isOnACPower() {
+                let actual = readCurrent()
+                if actual != 1, writeCurrent(1) {
+                    current = 1
+                    rebuildMenu()
+                }
+            }
+        } else if nightApplied {
+            nightApplied = false
+            if writeCurrent(0) {
+                current = 0
+                rebuildMenu()
+                flash(title: "夜间结束：恢复系统")
+            }
         }
     }
 }

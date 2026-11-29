@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.ps
 import Darwin
 
 // magled-helper — root daemon.
@@ -24,6 +25,9 @@ final class Helper {
     var run = true
     var persisted: UInt8 = 0
     var sMC: SMC.Client?
+    var onAC: Bool = true
+    var lastPowerSig: String?
+    var pendingForceAt: Date?
 
     init() {
         guard geteuid() == 0 else {
@@ -35,6 +39,10 @@ final class Helper {
         if persisted != 0 {
             apply(persisted, force: true)
             log("helper: re-applied persisted mode 0x\(String(persisted, radix: 16)) on start")
+        }
+        if let ps = readPowerState() {
+            self.onAC = ps.onAC
+            self.lastPowerSig = ps.sig
         }
     }
 
@@ -55,13 +63,34 @@ final class Helper {
         try? String(format: "%02x", v).write(toFile: modeFile, atomically: true, encoding: .ascii)
     }
 
+    func readPowerState() -> (onAC: Bool, sig: String)? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
+        }
+        for ps in list {
+            guard let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] else {
+                continue
+            }
+            if let type = desc[kIOPSTypeKey] as? String, type != kIOPSInternalBatteryType {
+                continue
+            }
+            let state = (desc[kIOPSPowerSourceStateKey] as? String) ?? "?"
+            let ac = (state == kIOPSACPowerValue)
+            let charging = (desc[kIOPSIsChargingKey] as? Bool) ?? false
+            let charged = (desc[kIOPSIsChargedKey] as? Bool) ?? false
+            return (ac, "\(state)|c=\(charging)|f=\(charged)")
+        }
+        return nil
+    }
+
     @discardableResult
     func apply(_ v: UInt8, force: Bool) -> Bool {
         guard SMC.isLEDKeySupported() else {
             log("helper: ACLC key not present on this machine (no MagSafe 3 hardware?) — skipping")
             return false
         }
-        if !force, let cur = try? sMC?.readByte(SMC.magSafeLEDKey), cur == v { return true }
+        if !force, let cur = currentLED(), cur == v { return true }
         do {
             if sMC == nil { sMC = try SMC.Client() }
             try sMC!.writeByte(SMC.magSafeLEDKey, v)
@@ -152,16 +181,45 @@ final class Helper {
             guard kAllowed.contains(v) else { return "ERR disallowed" }
             persisted = v
             savePersisted(v)
+            pendingForceAt = nil
             return apply(v, force: true) ? String(format: "OK %02x", v) : "ERR write-failed"
         default:
             return "ERR unknown-command"
         }
     }
 
+    var watchdogInterval: TimeInterval {
+        if !onAC { return 60 }
+        return persisted != 0 ? 25 : 30
+    }
+
     func watchdogTick() {
-        guard persisted != 0 else { return }
+        if let ps = readPowerState() {
+            onAC = ps.onAC
+            if ps.sig != lastPowerSig {
+                let prev = lastPowerSig ?? "nil"
+                lastPowerSig = ps.sig
+                if persisted != 0 && onAC {
+                    log("helper: power state changed (\(prev) -> \(ps.sig)), scheduling force re-assert of 0x\(String(persisted, radix: 16)) in 2s")
+                    pendingForceAt = Date().addingTimeInterval(2)
+                } else if !onAC {
+                    pendingForceAt = nil
+                }
+            }
+        }
+
+        if let due = pendingForceAt, Date() >= due {
+            pendingForceAt = nil
+            if persisted != 0 && onAC {
+                log("helper: force re-asserting 0x\(String(persisted, radix: 16)) after power state change")
+                _ = apply(persisted, force: true)
+                return
+            }
+        }
+
+        guard onAC, persisted != 0 else { return }
         if SMC.isLEDKeySupported(),
-           let cur = try? sMC?.readByte(SMC.magSafeLEDKey),
+           let cur = currentLED(),
            cur != persisted {
             log("helper: watchdog — LED state drifted to 0x\(String(cur, radix: 16)), re-asserting 0x\(String(persisted, radix: 16))")
             _ = apply(persisted, force: true)
@@ -183,16 +241,25 @@ var stopFlag = false
 signal(SIGTERM) { _ in stopFlag = true }
 signal(SIGINT) { _ in stopFlag = true }
 
-log("helper: magled v1.0 started (pid \(getpid()), mode 0x\(String(helper.persisted, radix: 16)))")
+log("helper: magled v1.1.1 started (pid \(getpid()), mode 0x\(String(helper.persisted, radix: 16)))")
+
+var nextWatchdog = Date().addingTimeInterval(helper.watchdogInterval)
 
 while !stopFlag {
+    let now = Date()
+    var nextDue = nextWatchdog
+    if let pending = helper.pendingForceAt, pending < nextDue {
+        nextDue = pending
+    }
+    let remaining = max(1, Int(ceil(nextDue.timeIntervalSince(now))))
+
     var set = fd_set()
     withUnsafeMutablePointer(to: &set) { p in
         p.withMemoryRebound(to: Int8.self, capacity: MemoryLayout<fd_set>.size) { raw in
             for i in 0..<MemoryLayout<fd_set>.size { raw[i] = 0 }
         }
     }
-    var tv = timeval(tv_sec: 20, tv_usec: 0)
+    var tv = timeval(tv_sec: remaining, tv_usec: 0)
     withUnsafeMutablePointer(to: &set) { spOuter in
         spOuter.withMemoryRebound(to: fd_set.self, capacity: 1) { sp in
             withUnsafeMutablePointer(to: &tv) { tpOuter in
@@ -201,17 +268,22 @@ while !stopFlag {
                     let n = select(Int32(helper.fd) + 1, sp, nil, nil, tp)
                     if n > 0 {
                         helper.handleOne()
-                    } else if n == 0 {
-                        helper.watchdogTick()
-                    } else if errno != EINTR {
+                    } else if n < 0 && errno != EINTR {
                         log("helper: select error: \(String(errno))")
                     }
                 }
             }
         }
     }
-    // allow signal handler to interrupt select
-    usleep(1_000_000)
+
+    let after = Date()
+    let pendingDue = helper.pendingForceAt.map { after >= $0 } ?? false
+    if after >= nextWatchdog {
+        helper.watchdogTick()
+        nextWatchdog = Date().addingTimeInterval(helper.watchdogInterval)
+    } else if pendingDue {
+        helper.watchdogTick()
+    }
 }
 
 log("helper: shutting down")
